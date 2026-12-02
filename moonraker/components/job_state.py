@@ -48,7 +48,9 @@ class JobState:
             result = await kapis.subscribe_objects(sub, self._status_update)
         except self.server.error:
             logging.info("Error subscribing to print_stats")
-        self.last_print_stats = result.get("print_stats", {})
+        # Copy: the subscription cache updates this dict in place, which would
+        # make every later status update look like "no state change".
+        self.last_print_stats = dict(result.get("print_stats", {}))
         if "state" in self.last_print_stats:
             state = self.last_print_stats["state"]
             logging.info(f"Job state initialized: {state}")
