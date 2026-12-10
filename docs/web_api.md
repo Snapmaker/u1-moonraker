@@ -4652,6 +4652,24 @@ A list of configured webcams:
 }
 ```
 
+#### Stream a File-Backed Webcam
+
+Webcams configured with the `stream_file` option (see the
+[webcam configuration](configuration.md#webcam) documentation) are served
+by Moonraker directly as an MJPEG stream:
+
+HTTP request:
+```http
+GET /server/webcams/stream/<name>
+```
+
+The response is a `multipart/x-mixed-replace` stream containing each
+distinct JPEG frame as the underlying file changes, capped by the
+webcam's `target_fps`.  Any MJPEG consumer (browsers, Home Assistant,
+Frigate, AI monitoring tools) may connect to this URL; it is also the
+`stream_url` reported for such webcams by the list and item APIs.
+Requests for an unknown webcam, or one without `stream_file`, return 404.
+
 #### Get Webcam Information
 
 HTTP request:
