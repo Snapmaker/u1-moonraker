@@ -382,11 +382,22 @@ target_fps_idle: 5
 stream_url:
 #   The url for the camera stream request.  This may be a full url or a
 #   relative path (ie: /webcam?action=stream) if the stream is served on the
-#   same host as Moonraker at port 80.  This parameter must be provided.
+#   same host as Moonraker at port 80.  This parameter must be provided
+#   unless `stream_file` is set.
 snapshot_url:
 #   The url for the camera snapshot request.  This may be a full url or a
 #   relative path (ie: /webcam?action=stream) if the stream is served on the
 #   same host as Moonraker at port 80.  The default is an empty url.
+stream_file:
+#   The path to a JPEG file that a camera daemon periodically rewrites,
+#   for example the Snapmaker U1 internal camera's monitor.jpg.  When set
+#   and `stream_url` is empty, Moonraker serves the file itself as an
+#   MJPEG stream at /server/webcams/stream/<name>, sending each distinct
+#   frame at the rate the file changes (capped by `target_fps`).  This
+#   gives snapshot-only cameras a standard stream for front ends and for
+#   external consumers such as Home Assistant, Frigate, or AI monitoring
+#   tools, without running a separate MJPEG server.  The default is an
+#   empty path (disabled).
 flip_horizontal: False
 #   A boolean value indicating whether the stream should be flipped
 #   horizontally.  The default is false.
