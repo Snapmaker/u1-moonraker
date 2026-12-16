@@ -878,13 +878,16 @@ class MQTTClient(APITransport):
                     payload = {'eventtime': eventtime, 'value': objval[statekey]}
                     self.publish_topic(
                         f"{self.klipper_state_prefix}/{objkey}/{statekey}",
-                        payload, retain=True)
+                        payload)
         else:
             # payload = {'eventtime': eventtime, 'status': status}
             # change status format to matching websocket, for app convenient
             payload = {'jsonrpc': '2.0', 'method': 'notify_status_update',
                         'params': [status, eventtime]}
-            self.publish_topic(self.klipper_status_topic, payload, retain=True)
+            # No retain: retained snapshots redelivered on re-subscribe after
+            # an abnormal reboot are stale (e.g. pre-crash shutdown) and cause
+            # false shutdown popups on clients.
+            self.publish_topic(self.klipper_status_topic, payload)
 
     def get_instance_name(self) -> str:
         return self.instance_name

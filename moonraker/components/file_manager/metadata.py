@@ -58,6 +58,21 @@ def _sync_open(path, mode='w', encoding=None, errors=None):
     return os.fdopen(fd, fd_mode, **kwargs)
 
 
+def _sync_save_png(im: Image.Image, path: str) -> None:
+    """Save a PIL image durably.
+
+    A regular ``im.save()`` only writes through the page cache: after a
+    sudden power loss the file's data blocks may be missing while its
+    inode (and recorded size) survive, leaving a corrupt PNG that is
+    never regenerated because the cached metadata still matches.
+    Writing with O_SYNC and fsync makes the thumbnail durable.
+    """
+    with _sync_open(path, "wb") as f:
+        im.save(f, format="PNG")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 # Regex helpers.  These methods take patterns with placeholders
 # to insert the correct regex capture group for floats, ints,
 # and strings:
@@ -227,6 +242,9 @@ class BaseSlicer(object):
     def parse_filament_type(self) -> Optional[str]:
         return None
 
+    def parse_filament_is_support(self) -> Optional[List[int]]:
+        return None
+
     def parse_estimated_time(self) -> Optional[float]:
         return None
 
@@ -339,7 +357,7 @@ class BaseSlicer(object):
                 with Image.open(thumb_path) as im:
                     # Create 96x96 thumbnail
                     im.thumbnail((96, 96))
-                    im.save(thumb_path_medium, format="PNG")
+                    _sync_save_png(im, thumb_path_medium)
                     parsed_matches.insert(0, {
                         'width': im.width, 'height': im.height,
                         'size': os.path.getsize(thumb_path_medium),
@@ -499,6 +517,15 @@ class PrusaSlicer(BaseSlicer):
 
     def parse_filament_type(self) -> Optional[str]:
         return regex_find_string(r";\sfilament_type\s=\s(%S)", self.footer_data)
+
+    def parse_filament_is_support(self) -> Optional[List[int]]:
+        line = regex_find_string(
+            r";\sfilament_is_support\s=\s(%S)", self.footer_data)
+        if line:
+            flags = regex_find_ints(r"(%D)", line)
+            if flags:
+                return flags
+        return None
 
     def parse_filament_volume_type(self) -> Optional[str]:
         result = regex_find_string(r";\sfilament_volume_type\s=\s(%S)", self.footer_data)
@@ -802,7 +829,7 @@ class Cura(BaseSlicer):
                 })
                 # Create 96x96 thumbnail
                 im.thumbnail((32, 32), Image.Resampling.LANCZOS)
-                im.save(thumb_path_medium, format="PNG")
+                _sync_save_png(im, thumb_path_medium)
                 thumbs.insert(0, {
                     'width': im.width, 'height': im.height,
                     'size': os.path.getsize(thumb_path_medium),
@@ -1216,6 +1243,7 @@ SUPPORTED_DATA = [
     'nozzle_temp',
     'nozzle_diameter_list',
     'filament_volume_type',
+    'filament_is_support',
     'process_flow_support',
     'print_sequence',
     'thumbnails']

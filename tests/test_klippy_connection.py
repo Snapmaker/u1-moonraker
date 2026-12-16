@@ -230,8 +230,51 @@ def test_process_unknown_request(base_server: Server,
     cmd = {"id": 4543}
     kconn = base_server.klippy_connection
     kconn._process_command(cmd)
-    expected = f"No request matching request ID: 4543, response: {cmd}"
+    expected = (
+        f"No request matching request ID: 4543, response: {cmd}. "
+        "Pending requests: none"
+    )
     assert expected == caplog.messages[-1]
+
+@pytest.mark.asyncio
+async def test_startup_step_timeout(base_server: Server):
+    """A hung startup operation must fail within its configured timeout."""
+    async def never_complete():
+        await asyncio.sleep(1.)
+
+    with pytest.raises(ServerError, match="timeout test.*timed out after"):
+        await base_server.klippy_connection._run_startup_step(
+            "timeout test", never_complete(), timeout=.01)
+
+
+@pytest.mark.asyncio
+async def test_startup_retries_after_transient_failure(base_server: Server):
+    """A transient startup failure must be retried instead of killing init."""
+    base_server.server_running = True
+    kconn = base_server.klippy_connection
+    attempts = 0
+
+    async def mock_check_ready():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ServerError("transient startup failure", 500)
+        kconn._klippy_initializing = False
+
+    kconn._check_ready = mock_check_ready
+    kconn.is_connected = lambda: True
+    ret = await kconn._init_klippy_connection()
+    assert ret is True
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_klippy_request_ids_are_monotonic():
+    """Request IDs must never be based on reusable object addresses."""
+    first = KlippyRequest("first", {})
+    second = KlippyRequest("second", {})
+    assert second.id > first.id
+
 
 def test_process_invalid_request(base_server: Server):
     req = KlippyRequest("", {})

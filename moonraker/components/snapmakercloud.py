@@ -224,21 +224,52 @@ class SnapmakerCloud:
                         f"options={options}, print_plate={print_plate}, "
                         f"extra_info={extra_info}")
 
-            self.cache.extra_info = extra_info or {}
-            if self.cache.extra_info:
-                await self._save_print_extra_info()
-
             result = await self.print_handler.process_local_file(
                 file_path=file_path,
                 options=options,
                 print_plate=print_plate
             )
-            if result.get("state") != "success":
-                self._clear_print_extra_info()
+            # Only replace extra_info when the print actually started;
+            # a failed/busy request must not clobber the extra_info of a
+            # job that is currently printing.
+            if result.get("state") == "success":
+                self.cache.extra_info = extra_info or {}
+                if self.cache.extra_info:
+                    await self._save_print_extra_info()
+                else:
+                    self._clear_print_extra_info()
             return result
         except Exception as e:
             logging.exception(f"start_local_print error: {e}")
             return {"state": "error", "message": f"Exception: {e}"}
+
+    def _notify_precheck_failed(self,
+                                result: Dict[str, Any],
+                                extra_info: Optional[Dict[str, Any]]) -> None:
+        # start_cloud_print precheck failure (reply is not "success"):
+        # push an extra notification so the cloud can reconcile the job.
+        # The client's task id rides in extra_info and is echoed back
+        # (same convention as the other notifications). Note that
+        # cache.extra_info may not be written yet on failure (the busy
+        # branch returns before download_file caches it), so the request
+        # param extra_info must be used. Best-effort: a notification
+        # failure must not swallow the failure reply.
+        try:
+            payload = {
+                "state": result.get("state", "error"),
+                "message": result.get("message", ""),
+            }
+            if extra_info:
+                payload["extra_info"] = {
+                    **extra_info,
+                    "dev_user_id": self._get_cloud_userid(),
+                }
+            logging.info(f"notify_cloud_print_precheck_failed: {payload}")
+            self.mqtt.publish_notification(
+                "notify_cloud_print_precheck_failed", payload)
+        except Exception:
+            logging.exception(
+                "Failed to send notify_cloud_print_precheck_failed")
 
     async def _handle_start_cloud_print(self,
                                    web_request: WebRequest
@@ -257,19 +288,30 @@ class SnapmakerCloud:
             logging.info(f"free_space: {free_space}, total_space: {total_space}")
             if free_space <= 0 or filesize > free_space:
                 logging.error(f"not enough space for file {filesize} > {free_space}")
-                return {'state': 'error', 'message': 'not enough space for file'}
+                result = {'state': 'error', 'message': 'not enough space for file'}
+                self._notify_precheck_failed(result, extra_info)
+                return result
 
             logging.info(f"start:{auto_start}, checksum: {checksum}, "
                             f"type: {filetype}, size: {filesize}, print_plate: {print_plate}, options: {options}, "
                             f"extra_info: {extra_info}")
-            return await self.print_handler.download_file(
+            result = await self.print_handler.download_file(
                 url, auto_start, checksum, filetype, print_plate, options, extra_info)
+            if result.get("state") != "success":
+                self._notify_precheck_failed(result, extra_info)
+            return result
         except Exception as e:
             logging.error(f"{e}")
-            return {
+            result = {
                 "state": "error",
                 "message": "exception: {}".format(e)
             }
+            # The exception may have been raised during argument parsing
+            # (before extra_info was bound); re-reading is safe since get
+            # returns the default for missing keys instead of raising.
+            self._notify_precheck_failed(
+                result, web_request.get("extra_info", None))
+            return result
 
     async def _handle_pull_file(self,
                                 web_request: WebRequest
@@ -844,6 +886,11 @@ class PrintHandler:
         return eventtime + self.CHECK_INTERVAL
 
     def _attach_print_extra_info(self, event: Dict[str, Any]) -> None:
+        # Download progress/state notifications of an upload-only pull
+        # (auto_start=False) are unrelated to the printing job and must not
+        # carry the printing job's extra_info.
+        if not self.auto_start:
+            return
         if self.cache.extra_info:
             event['extra_info'] = {
                 **self.cache.extra_info,
@@ -924,11 +971,16 @@ class PrintHandler:
             self.download_file_name = target_file.name
             self.auto_start = start
             self.download_time = 0
-        # Store extra_info from cloud print request, clear on absent to
-        # prevent stale data leaking into the next print's notification.
-        self.cache.extra_info = extra_info or {}
-        if self.cache.extra_info:
-            await self.snapmakercloud._save_print_extra_info()
+        # Only a print-start request may replace extra_info: an upload-only
+        # pull (start=False) must not clobber the extra_info of a job that
+        # is currently printing, or its later pause/resume notifications
+        # lose the print_task_id.
+        if start:
+            self.cache.extra_info = extra_info or {}
+            if self.cache.extra_info:
+                await self.snapmakercloud._save_print_extra_info()
+            else:
+                self.snapmakercloud._clear_print_extra_info()
         if options is None:
             coro = self._download_sm_file(url, start, checksum, filetype, print_plate)
         else:
@@ -1018,6 +1070,12 @@ class PrintHandler:
             return None
 
         shutil.move(tmp_path, fpath)
+        # The move may have replaced a same-named file: drop its stale
+        # metadata immediately so no client reads outdated values before
+        # the inotify-triggered rescan completes.
+        ret = self.fm.gcode_metadata.remove_file_metadata(fpath.name)
+        if ret is not None:
+            await ret
         return fpath
 
     async def _start_cloud_print_async(
@@ -1038,36 +1096,44 @@ class PrintHandler:
             gcode_filename = await self._download_and_process_file(url, checksum, filetype, print_plate, gc_path, target_file)
             if gcode_filename is None:
                 logging.error(f"download file failed: {url}")
-                self.snapmakercloud._clear_print_extra_info()
+                if start:
+                    self.snapmakercloud._clear_print_extra_info()
                 return None
 
             if not gcode_filename.exists():
                 logging.error(f"downloaded file not found: {gcode_filename}")
                 self._notify_download_state("error", f"Downloaded file not found: {gcode_filename.name}")
-                self.snapmakercloud._clear_print_extra_info()
+                if start:
+                    self.snapmakercloud._clear_print_extra_info()
                 return None
 
             result = await self.process_local_file(gcode_filename.name, start, options, print_plate, True)
-            if result.get("state") != "success" or not start:
+            if start and result.get("state") != "success":
                 self.snapmakercloud._clear_print_extra_info()
             return None
         except Exception as e:
             self._notify_download_state("error", f"start cloud print failed: {e}")
             logging.error(f"start cloud print failed: {e}")
-            self.snapmakercloud._clear_print_extra_info()
+            if start:
+                self.snapmakercloud._clear_print_extra_info()
             return None
         finally:
             await self._reset_download_state()
 
     async def cancel(self):
+        # Only cancelling a print-start download may drop extra_info;
+        # cancelling an upload-only pull must not clobber the extra_info of
+        # a job that is currently printing.
         if self.download_task is None:
-            self.snapmakercloud._clear_print_extra_info()
+            if self.auto_start:
+                self.snapmakercloud._clear_print_extra_info()
             return {"state": "error", "message": "we are not pulling any file"}
         elif not self.download_task.done():
             self.download_task.cancel()
             self.download_task = None
             self._notify_download_state("cancel", "user cancel downloading")
-            self.snapmakercloud._clear_print_extra_info()
+            if self.auto_start:
+                self.snapmakercloud._clear_print_extra_info()
             await self._reset_download_state()
             return {"state": "success"}
         else:
@@ -1075,7 +1141,8 @@ class PrintHandler:
             self.download_progress = -1
             self.download_time = 0.0
             self._notify_download_state("cancel", "user cancel downloading")
-            self.snapmakercloud._clear_print_extra_info()
+            if self.auto_start:
+                self.snapmakercloud._clear_print_extra_info()
             await self._reset_download_state()
             return {"state": "error", "message": "pulling task is exited"}
 
@@ -1493,7 +1560,7 @@ class PrintHandler:
             logging.info(f"final state: {state}, message: {message}")
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)  # remove the tmp file after handling gcode
-            if state != "ready" or args.get("print") != "true":
+            if start and (state != "ready" or args.get("print") != "true"):
                 self.snapmakercloud._clear_print_extra_info()
         return
 
@@ -1626,31 +1693,70 @@ class PrintHandler:
                 return {"state": "error", "message": "Printer is busy, cannot start print"}
 
             metadata = self.fm.gcode_metadata.get(relative_path, None)
-            if metadata is None:
-                logging.debug(f"Metadata not found for {relative_path}, checking scan status")
+            try:
+                path_info = self.fm.get_path_info(str(full_path), "gcodes")
+            except Exception as e:
+                if from_cloud:
+                    self._notify_download_state("error", f"Failed to get file info: {e}")
+                logging.error(f"Failed to get path info for {relative_path}: {e}")
+                return {"state": "error", "message": f"Failed to get file info: {e}"}
+
+            # A same-named file may have been replaced since the last parse
+            # (e.g. a cloud print overwriting a local file). Never start the
+            # print against stale metadata: clients cache gcode_start/end_byte
+            # from it and would show wrong progress for the whole job.
+            scan_wait_timeout = 30.  # seconds: covers a normal scan (~1-2s), queueing and one rescan
+
+            async def wait_for_scan(what: str) -> bool:
+                # Wait for an in-flight metadata scan of the file to finish.
+                # Returns False on timeout so the caller can abort instead
+                # of hanging forever when the scan pipeline is wedged.
+                wait_start = asyncio.get_running_loop().time()
+                logging.info(
+                    f"Metadata scan in progress for {relative_path} ({what}), waiting...")
+                while self.fm.gcode_metadata.is_file_processing(relative_path):
+                    if asyncio.get_running_loop().time() - wait_start > scan_wait_timeout:
+                        return False
+                    await asyncio.sleep(0.1)
+                logging.info(
+                    f"Metadata scan for {relative_path} finished after "
+                    f"{asyncio.get_running_loop().time() - wait_start:.1f}s")
+                return True
+
+            if metadata is None or not self.fm.gcode_metadata.has_valid_metadata(
+                relative_path, path_info
+            ):
                 if self.fm.gcode_metadata.is_file_processing(relative_path):
-                    logging.debug(f"Metadata scan in progress for {relative_path}, waiting...")
-                    while self.fm.gcode_metadata.is_file_processing(relative_path):
-                        await asyncio.sleep(0.1)
-                    metadata = self.fm.gcode_metadata.get(relative_path, None)
+                    if not await wait_for_scan("initial"):
+                        logging.error(f"Timed out waiting for metadata scan of {relative_path}")
+                        if from_cloud:
+                            self._notify_download_state("error", "Metadata scan timed out")
+                        return {"state": "error", "message": "Metadata scan timed out"}
                 else:
                     logging.info(f"Starting metadata scan for {relative_path}")
-                    try:
-                        path_info = self.fm.get_path_info(str(full_path), "gcodes")
-                    except Exception as e:
-                        if from_cloud:
-                            self._notify_download_state("error", f"Failed to get file info: {e}")
-                        logging.error(f"Failed to get path info for {relative_path}: {e}")
-                        return {"state": "error", "message": f"Failed to get file info: {e}"}
-
                     scan_event = self.fm.gcode_metadata.parse_metadata(relative_path, path_info)
                     await scan_event.wait()
-                    metadata = self.fm.gcode_metadata.get(relative_path, None)
-                    if metadata is None:
-                        logging.warning(f"Metadata scan completed but no metadata found for {relative_path}")
-                        if from_cloud:
-                            self._notify_download_state("error", "Failed to parse file metadata")
-                        return {"state": "error", "message": "Failed to parse file metadata"}
+                # Re-check after waiting: an in-flight scan may have been
+                # based on outdated info or failed. Wait for a concurrent
+                # scan, or trigger one more scan if the metadata is still
+                # not valid.
+                if not self.fm.gcode_metadata.has_valid_metadata(relative_path, path_info):
+                    if self.fm.gcode_metadata.is_file_processing(relative_path):
+                        if not await wait_for_scan("rescan"):
+                            logging.error(f"Timed out waiting for metadata rescan of {relative_path}")
+                            if from_cloud:
+                                self._notify_download_state("error", "Metadata scan timed out")
+                            return {"state": "error", "message": "Metadata scan timed out"}
+                    else:
+                        logging.info(f"Metadata still invalid for {relative_path}, rescanning")
+                        scan_event = self.fm.gcode_metadata.parse_metadata(relative_path, path_info)
+                        await scan_event.wait()
+                metadata = self.fm.gcode_metadata.get(relative_path, None)
+                if metadata is None:
+                    logging.warning(f"Metadata scan completed but no metadata found for {relative_path}")
+                    if from_cloud:
+                        self._notify_download_state("error", "Failed to parse file metadata")
+                    return {"state": "error", "message": "Failed to parse file metadata"}
 
             kapi: KlippyAPI = self.server.lookup_component("klippy_apis")
             try:

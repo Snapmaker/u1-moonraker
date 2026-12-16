@@ -294,7 +294,7 @@ class KlippyAPI(APITransport):
             'filament_max_volumetric_speed', 'filament_used_g', 'filament_used_mm',
             'outer_wall_acceleration', 'filament_volume_type', 'print_sequence',
             'outer_wall_speed_list', 'outer_wall_acceleration_list',
-            'process_flow_support',
+            'process_flow_support', 'filament_is_support',
             'slicer', 'slicer_version',
         ]
         new_script_parts = []

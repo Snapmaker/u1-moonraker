@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
+import re
 import socket
 import asyncio
 import logging
@@ -38,6 +39,10 @@ if TYPE_CHECKING:
 ZC_SERVICE_TYPE = "_snapmaker._tcp.local."
 LAN_MQTT_PORT = 1884
 SN_WATCH_INTERVAL = 10.0
+# An SN is only usable as a DNS label if it matches this pattern (legal
+# label characters, no leading hyphen, at most 63 bytes). Anything else
+# (empty, "--", control chars, ...) falls back to the instance UUID.
+_SN_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 
 class AsyncRunner:
     def __init__(self, ip_version: IPVersion) -> None:
@@ -87,6 +92,7 @@ class ZeroconfRegistrar:
         self.lock = asyncio.Lock()
         self._sn_path: Optional[pathlib.Path] = None
         self._sn_watcher_task: Optional[asyncio.Task] = None
+        self._last_invalid_sn: Optional[str] = None
         if self.bound_all:
             self.server.register_event_handler(
                 "machine:net_state_changed", self._update_service)
@@ -104,18 +110,25 @@ class ZeroconfRegistrar:
         app_args = self.server.get_app_args()
         instance_uuid: str = app_args["instance_uuid"]
         self._sn_path = pathlib.Path(app_args["data_path"]).joinpath(".lava.sn")
-        if (
-            machine.get_provider_type().startswith("systemd") and
-            "unit_name" in machine.get_moonraker_service_info()
-        ):
-            # Use the name of the systemd service unit to identify service
-            instance_name = machine.unit_name.capitalize()
+        # Unique service instance name: product SN when available, falling
+        # back to the first 8 hex digits of the persisted instance UUID.
+        # SN can be missing (first factory boot, .lava.sn not written yet)
+        # or a placeholder (e.g. a literal "--" left in the devinfo
+        # partition by a bad flash).
+        sn = machine.get_product_sn()
+        if not sn or not _SN_LABEL_RE.match(sn):
+            # Fail loud: the device has no valid identity, but mDNS keeps
+            # working (LAN is the only usable link for such devices).
+            logging.error(
+                f"zeroconf: invalid serial number '{sn}', "
+                f"falling back to uuid instance name '{instance_uuid[:8]}'"
+            )
+            instance_name = instance_uuid[:8]
+            self._last_invalid_sn = sn
         else:
-            # Use the UUID.  First 8 hex digits should be unique enough
-            instance_name = f"Moonraker-{instance_uuid[:8]}"
+            instance_name = sn
         hi = self.server.get_host_info()
         device_name = machine.get_device_name()
-        instance_name = machine.get_product_sn()
         host = self.mdns_name
         if client_mgr is None:
             logging.error("No access code found.  Please check your configuration.")
@@ -162,15 +175,19 @@ class ZeroconfRegistrar:
         }
         logging.info(f"Zeroconf props: {self.zc_service_props}")
 
-        self.zc_service_name = f"{self.mdns_name}.{ZC_SERVICE_TYPE}"
-        server_name = self.mdns_name or instance_name.lower()
+        self.zc_service_name = f"{instance_name}.{ZC_SERVICE_TYPE}"
+        # SRV target / A-record hostname follows the instance name so host
+        # naming stays model-agnostic (no hardcoded "U1-" prefix). It is
+        # fixed for the lifetime of the process and only changes on the
+        # next restart, together with the instance name.
+        self.server_name = f"{instance_name}.local."
         self.service_info = AsyncServiceInfo(
             ZC_SERVICE_TYPE,
             self.zc_service_name,
             addresses=self.addresses,
             port=LAN_MQTT_PORT,
             properties=self.zc_service_props,
-            server=f"U1-{instance_name}.local.",
+            server=self.server_name,
         )
         await self.runner.register_services([self.service_info])
         if self.ssdp_server is not None:
@@ -196,7 +213,24 @@ class ZeroconfRegistrar:
                 except OSError:
                     logging.exception(f"zeroconf: failed to read SN file {self._sn_path}")
                     continue
-                if not new_sn or new_sn == self.zc_service_props.get("sn", ""):
+                # Keep the fallback name when the file holds a value that
+                # is not a legal DNS label (empty, "--", ...), otherwise
+                # the raw value would clobber the TXT sn/target with
+                # garbage. Uppercase to match the product_info path used
+                # at init.
+                new_sn = new_sn.upper()
+                if not _SN_LABEL_RE.match(new_sn):
+                    # Fail loud, but only once per distinct invalid value
+                    # to avoid spamming every 10s.
+                    if new_sn != self._last_invalid_sn:
+                        logging.error(
+                            f"zeroconf: invalid SN '{new_sn}' in {self._sn_path}, "
+                            "keeping fallback instance name"
+                        )
+                        self._last_invalid_sn = new_sn
+                    continue
+                self._last_invalid_sn = None
+                if new_sn == self.zc_service_props.get("sn", ""):
                     continue
                 logging.info(f"zeroconf: SN changed -> '{new_sn}', updating mDNS")
                 await self._update_properties({"sn": new_sn})
@@ -234,7 +268,7 @@ class ZeroconfRegistrar:
                 addresses=self.addresses,
                 port=LAN_MQTT_PORT,
                 properties=self.zc_service_props,
-                server=f"U1-{self.zc_service_props['sn']}.local.",
+                server=self.server_name,
             )
             try:
                 await self.runner.register_services([self.service_info])
@@ -279,7 +313,7 @@ class ZeroconfRegistrar:
                 addresses=addresses,
                 port=LAN_MQTT_PORT,
                 properties=self.zc_service_props,
-                server=f"U1-{self.zc_service_props['sn']}.local.",
+                server=self.server_name,
             )
             try:
                 await self.runner.register_services([self.service_info])

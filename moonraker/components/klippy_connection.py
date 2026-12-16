@@ -11,6 +11,7 @@ import time
 import logging
 import getpass
 import asyncio
+import itertools
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
@@ -59,6 +60,12 @@ CACHE_EXCLUSIONS = {
 INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
 MAX_LOG_ATTEMPTS = 10 * LOG_ATTEMPT_INTERVAL
+# Bound every asynchronous startup operation.  A single lost Klippy response
+# must not leave Moonraker stuck in the STARTUP state forever.
+STARTUP_STEP_TIMEOUT = 30.
+# Startup retries happen every INIT_TIME seconds.  Throttle repeated failure
+# logs so one persistent problem does not flood moonraker.log.
+FAILURE_LOG_INTERVAL = 5.
 UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 SVC_INFO_KEY = "klippy_connection.service_info"
 SRC_PATH_KEY = "klippy_connection.path"
@@ -91,6 +98,17 @@ class KlippyConnection:
         self._path = pathlib.Path("~/klipper").expanduser()
         self._executable = pathlib.Path("~/klippy-env/bin/python").expanduser()
         self.init_attempts: int = 0
+        # These fields describe the current startup attempt and are included
+        # in failure diagnostics.  They intentionally remain on the
+        # connection object so later log messages can explain why startup did
+        # not complete.
+        self._startup_stage: str = "not started"
+        self._startup_begin_time: float = 0.
+        self._last_failure_log_time: float = 0.
+        # The startup event notifies components that subscriptions and basic
+        # Klippy state are available.  Never send it more than once for the
+        # same connection, even when a later initialization step is retried.
+        self._startup_event_sent: bool = False
         self._state: KlippyState = KlippyState.DISCONNECTED
         self._state.set_message("Klippy Disconnected")
         self.subscriptions: Dict[APITransport, Subscription] = {}
@@ -187,6 +205,108 @@ class KlippyConnection:
                 asyncio.shield(self.connection_task), timeout=timeout)
         return self.is_connected()
 
+    def _pending_request_summary(self) -> str:
+        """Return a compact, log-safe view of incomplete Klippy requests.
+
+        A missing or mismatched response is much easier to diagnose when the
+        log shows which requests are still waiting and for how long.
+        """
+        if not self.pending_requests:
+            return "none"
+        now = time.monotonic()
+        requests = []
+        for req_id, request in self.pending_requests.items():
+            elapsed = now - request.created_at
+            requests.append(
+                f"{req_id}:{request.rpc_method}({elapsed:.2f}s)")
+        return ", ".join(requests)
+
+    def _startup_diagnostics(self) -> str:
+        """Build a one-line snapshot of the startup state machine.
+
+        The stack frames come from the connection task and identify the
+        coroutine that is currently waiting when a startup step times out.
+        """
+        task = self.connection_task
+        stack: List[str] = []
+        if task is not None and not task.done():
+            for frame in task.get_stack(limit=10):
+                stack.append(
+                    f"{pathlib.Path(frame.f_code.co_filename).name}:"
+                    f"{frame.f_lineno}:{frame.f_code.co_name}")
+        stack_str = " <- ".join(stack) if stack else "unavailable"
+        return (
+            f"stage={self._startup_stage!r}, attempts={self.init_attempts}, "
+            f"connected={self.is_connected()}, "
+            f"identified={self._klippy_identified}, "
+            f"started={self._klippy_started}, "
+            f"initializing={self._klippy_initializing}, "
+            f"state={self._state.name}, "
+            f"pending={self._pending_request_summary()}, "
+            f"stack={stack_str}")
+
+    async def _run_startup_step(
+        self,
+        name: str,
+        operation: Awaitable[Any],
+        timeout: float = STARTUP_STEP_TIMEOUT
+    ) -> Any:
+        """Run one bounded step of the Klippy startup sequence.
+
+        The timeout is deliberately applied at this boundary rather than
+        relying on every Klippy API call to use its own timeout.  This covers
+        RPCs, subscriptions, event listeners, and other awaitables uniformly.
+        Errors are wrapped with the current startup diagnostics before being
+        propagated to ``_init_klippy_connection``, where a retry is scheduled.
+        """
+        self._startup_stage = name
+        start_time = time.monotonic()
+        logging.debug(f"Klippy startup step started: {name}")
+        try:
+            result = await asyncio.wait_for(operation, timeout)
+        except asyncio.CancelledError:
+            logging.info(f"Klippy startup step cancelled: {name}")
+            raise
+        except asyncio.TimeoutError as e:
+            raise ServerError(
+                f"Klippy startup step {name!r} timed out after "
+                f"{timeout:.3f} seconds. {self._startup_diagnostics()}",
+                500
+            ) from e
+        except Exception as e:
+            raise ServerError(
+                f"Klippy startup step {name!r} failed: {e}. "
+                f"{self._startup_diagnostics()}",
+                500
+            ) from e
+        elapsed = time.monotonic() - start_time
+        logging.info(
+            f"Klippy startup step complete: {name} ({elapsed:.3f}s)")
+        return result
+
+    def _log_startup_failure(self, exc: Exception) -> None:
+        """Log a startup failure with throttling and full context.
+
+        The first failure is logged at ERROR level with a traceback.  Rapid
+        retries are kept at DEBUG level for the next few seconds to avoid
+        filling the log with repetitions of the same failure.
+        """
+        now = time.monotonic()
+        if (
+            self._last_failure_log_time and
+            now - self._last_failure_log_time < FAILURE_LOG_INTERVAL
+        ):
+            logging.debug(
+                f"Klippy startup still failing at "
+                f"{self._startup_stage!r}: {exc}")
+            return
+        self._last_failure_log_time = now
+        logging.error(
+            f"Klippy startup attempt {self.init_attempts + 1} failed at "
+            f"{self._startup_stage!r}: {exc}\n"
+            f"Startup diagnostics: {self._startup_diagnostics()}",
+            exc_info=True)
+
     async def _read_stream(self, reader: asyncio.StreamReader) -> None:
         errors_remaining: int = 10
         while not reader.at_eof():
@@ -219,6 +339,11 @@ class KlippyConnection:
             request.set_exception(ServerError("Klippy Host not connected", 503))
             return
         data = jsonw.dumps(request.to_dict()) + b"\x03"
+        # DEBUG logging provides the request ID and method needed to correlate
+        # this write with the corresponding response when diagnosing a stall.
+        logging.debug(
+            f"Sending Klippy request: id={request.id}, "
+            f"method={request.rpc_method}")
         try:
             self.writer.write(data)
             await self.writer.drain()
@@ -366,32 +491,62 @@ class KlippyConnection:
             logging.info(f"Updated Stored Klipper Python Path: {kexec}")
 
     async def _init_klippy_connection(self) -> bool:
+        """Initialize the Klippy connection with bounded retries.
+
+        Each iteration calls ``_check_ready`` once.  A transient RPC failure
+        is logged and retried after ``INIT_TIME``; the connection is abandoned
+        only when the underlying Unix socket is no longer connected.
+        """
         self._klippy_identified = False
         self._klippy_started = False
         self._klippy_initializing = True
         self._methods_registered = False
         self._missing_reqs.clear()
         self.init_attempts = 0
+        self._startup_stage = "waiting for Klippy startup state"
+        self._startup_begin_time = time.monotonic()
+        self._last_failure_log_time = 0.
+        self._startup_event_sent = False
         self._state = KlippyState.STARTUP
         # self._last_state_message = None
         while self.server.is_running():
+            # Poll slowly enough to avoid busy-looping, but fast enough to
+            # react promptly when Klippy transitions from STARTUP to READY.
             await asyncio.sleep(INIT_TIME)
-            await self._check_ready()
+            try:
+                await self._check_ready()
+            except asyncio.CancelledError:
+                logging.info("Klippy connection initialization cancelled")
+                raise
+            except Exception as e:
+                # Do not terminate the connection task on a transient startup
+                # failure.  Keep the sequence alive so the next iteration can
+                # retry the failed stage.
+                self._log_startup_failure(e)
             if not self._klippy_initializing:
-                logging.debug("Klippy Connection Initialized")
+                elapsed = time.monotonic() - self._startup_begin_time
+                logging.info(
+                    f"Klippy Connection Initialized "
+                    f"(attempts={self.init_attempts + 1}, "
+                    f"elapsed={elapsed:.3f}s)")
                 return True
             if not self.is_connected():
                 self._klippy_initializing = False
                 break
             else:
+                # Count completed attempts for diagnostics.  The failure is
+                # still logged above before this counter is incremented.
                 self.init_attempts += 1
         logging.debug("Klippy Connection Failed to Init")
         return False
 
     async def _request_endpoints(self) -> None:
-        result = await self.klippy_apis.list_endpoints(default=None)
-        if result is None:
-            return
+        """Fetch and register Klippy's remotely callable endpoints.
+
+        No default is used here: a timeout or malformed response must reach
+        the startup retry loop instead of being silently treated as success.
+        """
+        result = await self.klippy_apis.list_endpoints()
         endpoints = result.get('endpoints', [])
         for ep in endpoints:
             if ep not in RESERVED_ENDPOINTS:
@@ -400,11 +555,19 @@ class KlippyConnection:
                     is_remote=True
                 )
 
-    async def _request_initial_subscriptions(self) -> None:
+    async def _request_initial_subscriptions(self) -> bool:
+        """Create the subscriptions required for Moonraker startup.
+
+        Both subscriptions are required for a complete startup.  Returning a
+        boolean lets ``_check_ready`` force another attempt instead of marking
+        Moonraker ready with only part of its Klippy event flow configured.
+        """
+        success = True
         try:
             await self.klippy_apis.subscribe_objects({'webhooks': None})
         except ServerError:
             logging.exception("Unable to subscribe to webhooks object")
+            success = False
         else:
             logging.info("Webhooks Subscribed")
         try:
@@ -413,10 +576,20 @@ class KlippyConnection:
             logging.exception(
                 "Unable to register gcode output subscription"
             )
+            success = False
         else:
             logging.info("GCode Output Subscribed")
+        return success
 
     async def _check_ready(self) -> None:
+        """Advance the Klippy connection through one startup attempt.
+
+        The method probes Klippy's reported state and performs the remaining
+        startup work only after Klippy leaves STARTUP.  Any failed bounded
+        step propagates to the retry loop in ``_init_klippy_connection``.
+        ``_klippy_initializing`` is cleared only after the ready listeners have
+        completed, so public state never reports READY prematurely.
+        """
         def _parse_coded_string(coded_string: str) -> Optional[Dict[str, int]]:
             try:
                 parts = coded_string.split('-')
@@ -465,10 +638,28 @@ class KlippyConnection:
                                 logging.info("Cannot handle motion exception: exception_manager component unavailable")
                 except Exception:
                     logging.exception(f"Failed to parse coded state message: {state_message}")
+        # Send Moonraker's identity only on the first successful info request.
+        # Subsequent probes are lightweight and avoid re-identifying the same
+        # connection on every retry.
         send_id = not self._klippy_identified
         result: Dict[str, Any]
+        self._startup_stage = "requesting Klippy info"
         try:
-            result = await self.klippy_apis.get_klippy_info(send_id)
+            # Klippy may take several seconds to load a large printer config.
+            # The timeout prevents a lost response from blocking this attempt
+            # indefinitely; the outer startup loop will try again.
+            result = await asyncio.wait_for(
+                self.klippy_apis.get_klippy_info(send_id),
+                STARTUP_STEP_TIMEOUT)
+        except asyncio.TimeoutError:
+            if (
+                self.init_attempts % LOG_ATTEMPT_INTERVAL == 0 and
+                self.init_attempts <= MAX_LOG_ATTEMPTS
+            ):
+                logging.info(
+                    "Klippy info request timed out. "
+                    f"{self._startup_diagnostics()}")
+            return
         except ServerError as e:
             if self.init_attempts % LOG_ATTEMPT_INTERVAL == 0 and \
                     self.init_attempts <= MAX_LOG_ATTEMPTS:
@@ -491,9 +682,13 @@ class KlippyConnection:
                     group_id=result.get("group_id", -1),
                     user_id=result.get("user_id", -1)
                 )
-                await self._get_service_info(klipper_pid)
+                await self._run_startup_step(
+                    "load Klipper service info",
+                    self._get_service_info(klipper_pid))
         self._klippy_info = dict(result)
-        state_message: str = self._state.message
+        old_state = self._state
+        old_message = old_state.message
+        state_message: str = old_message
         if "state_message" in self._klippy_info:
             state_message = self._klippy_info["state_message"]
             _handle_coded_exception(state_message)
@@ -505,17 +700,47 @@ class KlippyConnection:
         if send_id:
             self._klippy_identified = True
             self._save_path_info()
-            await self.server.send_event("server:klippy_identified")
+            # Notify listeners before endpoint registration because some
+            # components use the identified event to prepare their paths.
+            await self._run_startup_step(
+                "notify Klippy identified listeners",
+                self.server.send_event("server:klippy_identified"))
             # Request initial endpoints to register info, emergency stop APIs
-            await self._request_endpoints()
-        self._state = KlippyState.from_string(result["state"], state_message)
+            await self._run_startup_step(
+                "load initial Klippy endpoints",
+                self._request_endpoints())
+        self._state = KlippyState.from_string(
+            result["state"], state_message)
+        # Capture both the previous state and message so a message-only change
+        # is still visible in the log.  KlippyState instances carry the latest
+        # message, so these values must be captured before state mutation.
+        if old_state != self._state or old_message != state_message:
+            logging.info(
+                f"Klippy state transition: {old_state.name} -> "
+                f"{self._state.name}, message={state_message!r}")
         if self._state != KlippyState.STARTUP:
-            await self._request_initial_subscriptions()
+            # A non-STARTUP state is the signal that Klippy has finished its
+            # own configuration.  Subscribe before emitting the startup event,
+            # because startup listeners expect the event stream to be ready.
+            subscribed = await self._run_startup_step(
+                "subscribe to initial Klippy state",
+                self._request_initial_subscriptions())
+            if not subscribed:
+                raise ServerError(
+                    "Unable to complete initial Klippy subscriptions", 500)
             # Register remaining endpoints available
-            await self._request_endpoints()
+            await self._run_startup_step(
+                "load remaining Klippy endpoints",
+                self._request_endpoints())
             startup_state = self._state
-            await self.server.send_event("server:klippy_started", startup_state)
-            self._klippy_started = True
+            if not self._startup_event_sent:
+                # This event may have partially run if a previous attempt
+                # timed out.  Send it again only when it has not completed.
+                await self._run_startup_step(
+                    "notify Klippy startup listeners",
+                    self.server.send_event(
+                        "server:klippy_started", startup_state))
+                self._startup_event_sent = True
             is_klippy_shutdown = True
             if self._state != KlippyState.READY:
                 logging.info("\n" + self._state.message)
@@ -526,18 +751,31 @@ class KlippyConnection:
                     # Klippy shutdown during startup event
                     self.server.send_event("server:klippy_shutdown")
             else:
-                await self._verify_klippy_requirements()
-                # register methods with klippy
+                await self._run_startup_step(
+                    "verify Klippy requirements",
+                    self._verify_klippy_requirements())
+                # Register remote methods one at a time so a timeout identifies
+                # the exact method that prevented complete initialization.
                 for method in self.klippy_reg_methods:
                     try:
-                        await self.klippy_apis.register_method(method)
+                        await self._run_startup_step(
+                            f"register Klippy method {method!r}",
+                            self.klippy_apis.register_method(method))
                     except ServerError:
                         logging.exception(
                             f"Unable to register method '{method}'")
                 self._methods_registered = True
                 if self._state == KlippyState.READY:
-                    logging.info("Klippy ready")
-                    await self.server.send_event("server:klippy_ready")
+                    elapsed = time.monotonic() - self._startup_begin_time
+                    # This line is the definitive readiness marker.  It is
+                    # emitted only after subscriptions, endpoint registration,
+                    # requirement checks, and remote method registration.
+                    logging.info(
+                        f"Klippy ready (attempts={self.init_attempts + 1}, "
+                        f"elapsed={elapsed:.3f}s)")
+                    await self._run_startup_step(
+                        "notify Klippy ready listeners",
+                        self.server.send_event("server:klippy_ready"))
                     if self._state == KlippyState.SHUTDOWN:
                         # Klippy shutdown during ready event
                         self.server.send_event("server:klippy_shutdown")
@@ -551,20 +789,26 @@ class KlippyConnection:
 
                 if is_klippy_shutdown:
                     result: Dict[str, Any]
-                    result = await self.klippy_apis.get_klippy_info(send_id)
+                    result = await self._run_startup_step(
+                        "request final Klippy info",
+                        self.klippy_apis.get_klippy_info(send_id))
                     # klippy_info = dict(result)
                     # logging.info(f"Klippy Info: {klippy_info}")
                     self._klippy_info = dict(result)
                     if "state_message" in self._klippy_info:
                         state_message = self._klippy_info["state_message"]
                         _handle_coded_exception(state_message)
+            # Publish STARTUP completion only after all required ready
+            # listeners have returned.  This keeps ``state`` truthful while a
+            # retry is still in progress.
+            self._klippy_started = True
             self._klippy_initializing = False
 
     async def _verify_klippy_requirements(self) -> None:
-        result = await self.klippy_apis.get_object_list(default=None)
-        if result is None:
-            logging.info("Unable to retrieve Klipper Object List")
-            return
+        # Use the strict API variant so an unavailable object list fails this
+        # startup attempt and can be retried rather than being treated as a
+        # successful configuration check.
+        result = await self.klippy_apis.get_object_list()
         req_objs = set(["virtual_sdcard", "display_status", "pause_resume"])
         self._missing_reqs = req_objs - set(result)
         if self._missing_reqs:
@@ -576,7 +820,7 @@ class KlippyConnection:
         if "virtual_sdcard" not in self._missing_reqs:
             # Update the gcode path
             query_res = await self.klippy_apis.query_objects(
-                {'configfile': None}, default=None)
+                {'configfile': None})
             if query_res is None:
                 logging.info("Unable to set SD Card path")
             else:
@@ -608,10 +852,19 @@ class KlippyConnection:
         request: Optional[KlippyRequest]
         request = self.pending_requests.pop(req_id, None)
         if request is None:
-            logging.info(
+            # A response without a pending request usually means it arrived
+            # after a timeout.  Log the pending set to expose request-ID
+            # collisions, late responses, and the RPC that is currently stuck.
+            logging.warning(
                 f"No request matching request ID: {req_id}, "
-                f"response: {cmd}")
+                f"response: {cmd}. Pending requests: "
+                f"{self._pending_request_summary()}")
             return
+        # Correlate the response with the request method before completing the
+        # future; this line is useful in DEBUG logs for slow Klippy startup.
+        logging.debug(
+            f"Received Klippy response: id={req_id}, "
+            f"method={request.rpc_method}")
         if 'result' in cmd:
             result = cmd['result']
             if not result:
@@ -643,7 +896,11 @@ class KlippyConnection:
             self.subscription_cache.setdefault(field, {}).update(item)
         if 'webhooks' in status:
             wh: Dict[str, str] = status['webhooks']
-            state_message: str = self._state.message
+            # KlippyState carries its message on a shared enum-like instance.
+            # Capture the previous values before mutating that message.
+            old_state = self._state
+            old_message = old_state.message
+            state_message: str = old_message
             if "state_message" in wh:
                 state_message = wh["state_message"]
                 self._state.set_message(state_message)
@@ -660,6 +917,13 @@ class KlippyConnection:
                     logging.info("Klippy has shutdown")
                     self.server.send_event("server:klippy_shutdown")
                 self._state = new_state
+                if old_state != new_state or old_message != state_message:
+                    # Status updates may arrive while the initialization task
+                    # is still running.  Logging the transition helps identify
+                    # races between the two readiness paths.
+                    logging.info(
+                        f"Klippy state transition: {old_state.name} -> "
+                        f"{new_state.name}, message={state_message!r}")
         for conn, sub in self.subscriptions.items():
             conn_status: Dict[str, Any] = {}
             for name, fields in sub.items():
@@ -929,12 +1193,25 @@ class KlippyConnection:
                 await self._on_connection_closed()
         self.closing = False
 
-# Basic KlippyRequest class, easily converted to dict for json encoding
 class KlippyRequest:
+    """Represent one request sent over the Klippy Unix socket.
+
+    IDs must remain unique for the lifetime of the Moonraker process.  Using
+    object addresses (``id(self)``) can reuse a value after an object is
+    released, allowing a late response to satisfy an unrelated request.
+    """
+
+    # A monotonic counter avoids ID reuse without adding a dependency on UUID
+    # generation and keeps the JSON-RPC ID compact and integer-valued.
+    _id_generator = itertools.count(1)
+
     def __init__(self, rpc_method: str, params: Dict[str, Any]) -> None:
-        self.id = id(self)
+        self.id = next(self._id_generator)
         self.rpc_method = rpc_method
         self.params = params
+        # Pending-request diagnostics use monotonic time so wall-clock changes
+        # cannot produce negative or misleading elapsed durations.
+        self.created_at = time.monotonic()
         self._fut = asyncio.get_running_loop().create_future()
 
     async def wait(self, timeout: Optional[float] = None) -> Any:

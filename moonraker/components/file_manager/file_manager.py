@@ -72,6 +72,26 @@ USB_MOUNT_POINT="/mnt/udisk"
 USB_GCODE_DIR=".udisk"
 BUILT_IN_GCODE_DIR="/home/lava/origin_printer_data/builtin_gcodes"
 FACTORY_RESET_FLAG=".factory_reset"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _thumbnail_file_valid(thumb_path: str, size: int) -> bool:
+    """Check that a generated thumbnail PNG is intact.
+
+    After a sudden power loss the inode (including its recorded size)
+    may be journaled to disk while the data blocks are lost, so both
+    the size and the PNG magic bytes must be verified.
+    """
+    if not thumb_path or size <= 0:
+        return False
+    try:
+        if os.path.getsize(thumb_path) != size:
+            return False
+        with open(thumb_path, "rb") as f:
+            return f.read(len(PNG_MAGIC)) == PNG_MAGIC
+    except OSError:
+        return False
+
 
 class FileManager:
     def __init__(self, config: ConfigHelper) -> None:
@@ -481,6 +501,34 @@ class FileManager:
         if metadata is None:
             raise self.server.error(
                 f"Metadata not available for <{requested_file}>", 404)
+        # The file may have been replaced since the last parse (e.g. a
+        # cloud print overwriting a same-named file). Never serve stale
+        # metadata: validate size/mtime and force a reparse if invalid.
+        gc_root = self.file_paths.get("gcodes")
+        if not gc_root:
+            raise self.server.error("gcodes root not registered", 500)
+        gcpath = pathlib.Path(gc_root).joinpath(requested_file)
+        gc_root_abs = os.path.abspath(gc_root)
+        gcpath_abs = os.path.abspath(gcpath)
+        if not (gcpath_abs == gc_root_abs
+                or gcpath_abs.startswith(gc_root_abs + os.sep)):
+            # Reject path traversal attempts (e.g. "../" in the filename).
+            # Lexical check only: resolving symlinks would misjudge
+            # gcodes/.udisk (a symlink to the USB mount) as an escape.
+            raise self.server.error(
+                f"Invalid file name <{requested_file}>", 404)
+        try:
+            path_info = self.get_path_info(gcpath, "gcodes")
+        except OSError as e:
+            raise self.server.error(
+                f"File '{requested_file}' does not exist", 404) from e
+        if not self.gcode_metadata.has_valid_metadata(requested_file, path_info):
+            scan_event = self.gcode_metadata.parse_metadata(requested_file, path_info)
+            await scan_event.wait()
+            metadata = self.gcode_metadata.get(requested_file, None)
+            if metadata is None:
+                raise self.server.error(
+                    f"Failed to parse metadata for file '{requested_file}'", 500)
         metadata['filename'] = requested_file
         return metadata
 
@@ -526,13 +574,95 @@ class FileManager:
         self, web_request: WebRequest
     ) -> List[Dict[str, Any]]:
         requested_file: str = web_request.get_str("filename")
+        # The file may have been replaced since the last parse (e.g. a
+        # slicer re-sending a same-named file).  Never serve stale
+        # thumbnails: validate size/mtime and force a reparse if invalid
+        # (same policy as _handle_metadata_request).  The path check is
+        # textual (abspath, no symlink resolution) to keep ".udisk"
+        # mount points working.
+        gc_root = self.file_paths.get("gcodes")
+        if not gc_root:
+            return []
+        root_abs = os.path.abspath(gc_root)
+        target_abs = os.path.abspath(os.path.join(gc_root, requested_file))
+        if not (target_abs == root_abs or
+                target_abs.startswith(root_abs + os.sep)):
+            return []
+        rel_path = os.path.relpath(target_abs, root_abs)
+        if rel_path == ".":
+            # The request resolved to the root directory itself
+            return []
+        try:
+            path_info = self.get_path_info(target_abs, "gcodes")
+        except (OSError, ValueError):
+            # Missing files and malformed names (e.g. an embedded NUL
+            # byte) must fail soft: no thumbnails rather than a 500.
+            return []
         metadata: Optional[Dict[str, Any]]
-        metadata = self.gcode_metadata.get(requested_file, None)
+        metadata = self.gcode_metadata.get(rel_path, None)
+        if metadata is not None and not self.gcode_metadata.has_valid_metadata(
+                rel_path, path_info):
+            async with self.sync_lock:
+                # Re-check with fresh data inside the lock: the file may
+                # have been replaced again (or parsed by a concurrent
+                # upload) while we were waiting.
+                try:
+                    path_info = self.get_path_info(target_abs, "gcodes")
+                except (OSError, ValueError):
+                    return []
+                metadata = self.gcode_metadata.get(rel_path, None)
+                if metadata is not None and not self.gcode_metadata.has_valid_metadata(
+                        rel_path, path_info):
+                    scan_event = self.gcode_metadata.parse_metadata(
+                        rel_path, path_info)
+                    await scan_event.wait()
+                    metadata = self.gcode_metadata.get(rel_path, None)
         if metadata is None:
             return []
         if "thumbnails" not in metadata:
             return []
         thumblist: List[Dict[str, Any]] = metadata["thumbnails"]
+        # Validate the generated thumbnail files.  A sudden power loss
+        # may leave a thumbnail whose inode survives but whose data
+        # blocks were never written to disk.  The recorded metadata then
+        # still matches the file, so without this check the corrupt file
+        # would never be regenerated.  Force a re-extraction whenever any
+        # thumbnail is damaged.
+        gc_path: str = self.file_paths.get("gcodes", "")
+
+        def _thumbnails_damaged(md: Dict[str, Any]) -> bool:
+            return any(
+                not _thumbnail_file_valid(
+                    os.path.join(gc_path, info.get("relative_path", "")),
+                    info.get("size", 0)
+                )
+                for info in md.get("thumbnails", [])
+            )
+
+        if _thumbnails_damaged(metadata):
+            async with self.sync_lock:
+                # Re-check with fresh metadata inside the lock: a
+                # concurrent request may have repaired the thumbnails
+                # while we were waiting for the lock.
+                metadata = self.gcode_metadata.get(requested_file, None)
+                if metadata is None or "thumbnails" not in metadata:
+                    return []
+                if _thumbnails_damaged(metadata):
+                    gcpath = pathlib.Path(gc_path).joinpath(requested_file)
+                    if not gcpath.is_file():
+                        return []
+                    ret = self.gcode_metadata.remove_file_metadata(
+                        requested_file)
+                    if ret is not None:
+                        await ret
+                    path_info = self.get_path_info(gcpath, "gcodes")
+                    evt = self.gcode_metadata.parse_metadata(
+                        requested_file, path_info)
+                    await evt.wait()
+                    metadata = self.gcode_metadata.get(requested_file, None)
+                    if metadata is None or "thumbnails" not in metadata:
+                        return []
+                thumblist = metadata["thumbnails"]
         for info in thumblist:
             relpath: Optional[str] = info.pop("relative_path", None)
             if relpath is None:
@@ -820,7 +950,18 @@ class FileManager:
                     rel_path = self.get_relative_path(root, full_path)
                     metadata: Dict[str, Any] = self.gcode_metadata.get(
                         rel_path, {})
+                    # A same-named overwrite may leave the cached metadata
+                    # stale.  Never merge outdated fields (thumbnail refs,
+                    # slicer info, ...) and never let cached size/modified
+                    # shadow the fresh values just stat'ed above.
+                    if metadata and not self.gcode_metadata.has_valid_metadata(
+                            rel_path, path_info):
+                        metadata = {}
+                    fresh_fields = {
+                        k: path_info[k] for k in ("size", "modified")
+                    }
                     path_info.update(metadata)
+                    path_info.update(fresh_fields)
                 flist['files'].append(path_info)
         if root == "gcodes" or root == "camera":
             free, total = self.get_user_space()
@@ -1063,6 +1204,12 @@ class FileManager:
                 raise self.server.error(
                     "File is loaded, upload not permitted", 403)
         finfo = await self._process_uploaded_file(upload_info)
+        # The move may have replaced a same-named file: drop its stale
+        # metadata immediately so no client reads outdated thumbnails
+        # before the rescan completes (mirrors the cloud download path).
+        ret = self.gcode_metadata.remove_file_metadata(upload_info['filename'])
+        if ret is not None:
+            await ret
         await self.gcode_metadata.parse_metadata(
             upload_info['filename'], finfo).wait()
         started: bool = False
@@ -2755,6 +2902,15 @@ class MetadataStorage:
                 return False
         return True
 
+    def has_valid_metadata(self,
+                           fname: str,
+                           path_info: Dict[str, Any]
+                           ) -> bool:
+        # Public wrapper so other components can check whether the
+        # stored metadata still matches the file on disk without
+        # reaching into the private implementation.
+        return self._has_valid_data(fname, path_info)
+
     def remove_directory_metadata(self, dir_name: str) -> Optional[Awaitable]:
         if dir_name[-1] != "/":
             dir_name += "/"
@@ -2934,6 +3090,12 @@ class MetadataStorage:
             fname, (path_info, mevt) = \
                 list(self.pending_requests.items())[0]
             if self._has_valid_data(fname, path_info):
+                # Data is already valid, skip the scan. Pop the pending
+                # request first, otherwise this loop would spin on the
+                # same entry forever and is_file_processing() waiters
+                # would hang.
+                self.pending_requests.pop(fname, None)
+                logging.info(f"Metadata already valid for {fname}, skipping scan")
                 mevt.set()
                 continue
             ufp_path: Optional[str] = path_info.get('ufp_path', None)

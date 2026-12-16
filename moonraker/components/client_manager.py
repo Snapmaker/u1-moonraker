@@ -14,6 +14,7 @@ import json
 import logging
 import pathlib
 import random
+import time
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -50,6 +51,15 @@ class ClientManager:
 
         # Track last userid sent to mDNS so we can detect agent-initiated changes
         self._last_mdns_userid: str = ""
+
+        # Agent connection-state latch: push sync_config only when the state
+        # transitions to "connected" — unisrv republishes the notification
+        # every ~150s while connected and we only need one push per cycle.
+        self._last_agent_state: str = ""
+        self._last_agent_notify_time: float = 0.
+        # In-flight push task: keep a strong reference (asyncio holds only
+        # weak refs) and dedupe rapid transitions to one concurrent push.
+        self._sync_task: Optional[asyncio.Task] = None
 
         # ---------- GUI endpoints (HTTP/WebSocket → forward to unisrv) ----------
         self.server.register_endpoint(
@@ -118,7 +128,8 @@ class ClientManager:
             logging.error(f"Failed to handle screen notification: {e}")
 
     async def _handle_agent_notification(self, data: bytes) -> None:
-        """Handle agent status notifications — detect userid changes for mDNS."""
+        """Handle agent status notifications — userid changes for mDNS and
+        connection transitions for sync_config pushes."""
         try:
             msg = jsonw.loads(data)
             method = msg.get("method", "")
@@ -135,6 +146,24 @@ class ClientManager:
                 self._last_mdns_userid = agent_userid
                 self.server.send_event(
                     "snapmaker:update_mdns_info", {'userid': agent_userid})
+            state = params[0].get("state")
+            if state is not None:
+                now = time.monotonic()
+                # Reset the latch after a long silence: unisrv restarts may
+                # be missed while moonraker's local MQTT link is down, and a
+                # stuck "connected" latch would suppress the push after the
+                # agent reconnects.
+                if now - self._last_agent_notify_time > 300.:
+                    self._last_agent_state = ""
+                self._last_agent_notify_time = now
+                if (state == "connected" and state != self._last_agent_state
+                        and (self._sync_task is None
+                             or self._sync_task.done())):
+                    logging.info(
+                        "smclient: agent connected, pushing sync_config")
+                    self._sync_task = self.server.get_event_loop().create_task(
+                        self._push_sync_config())
+                self._last_agent_state = state
         except Exception as e:
             logging.error(f"Failed to handle agent notification: {e}")
 
@@ -187,6 +216,36 @@ class ClientManager:
         if "error" in resp:
             logging.warning(f"client_manager: {method} returned error: {resp['error']}")
         return resp
+
+    # ==================================================================
+    # sync_config push – accumulated print time
+    # ==================================================================
+
+    async def _push_sync_config(self) -> None:
+        try:
+            history = self.server.lookup_component("history", None)
+            if history is None or self.mqtt is None:
+                logging.warning("smclient: cannot push sync_config: "
+                                "history or mqtt component unavailable")
+                return
+            # int() is required: unisrv reads this as uint64_t and would
+            # reject the JSON float stored in job_totals.
+            total_print_time = int(
+                history.get_job_totals().get("total_print_time", 0))
+            params = {"total_print_time": total_print_time}
+            for attempt in range(3):
+                resp = await self._call_unisrv("mqtt_agent.sync_config", params)
+                if resp is not None and "error" not in resp:
+                    logging.info(f"smclient: sync_config pushed: "
+                                 f"total_print_time={total_print_time}s")
+                    return
+                if attempt < 2:
+                    await asyncio.sleep(1.)
+            logging.warning("smclient: sync_config push failed after "
+                            "3 attempts: "
+                            f"total_print_time={total_print_time}s")
+        except Exception as e:
+            logging.error(f"smclient: sync_config push error: {e}")
 
     # ==================================================================
     # Query helpers – used by external components
