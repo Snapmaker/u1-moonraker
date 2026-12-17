@@ -5,17 +5,25 @@
 # This file may be distributed under the terms of the GNU GPLv3 license
 
 from __future__ import annotations
+import asyncio
+import hashlib
+import os
 import re
 import ipaddress
 import socket
+import time
 import uuid
 import logging
+from urllib.parse import quote as url_quote, unquote as url_unquote
+from tornado.iostream import StreamClosedError
 from ..common import RequestType
+from .application import AuthorizedRequestHandler
 from typing import (
     TYPE_CHECKING,
     Optional,
     Dict,
     List,
+    Tuple,
     Any,
 )
 
@@ -34,6 +42,7 @@ if TYPE_CHECKING:
 CAM_FIELDS = {
     "name": "name", "service": "service", "target_fps": "targetFps",
     "stream_url": "urlStream", "snapshot_url": "urlSnapshot",
+    "stream_file": "streamFile",
     "flip_horizontal": "flipX", "flip_vertical": "flipY",
     "enabled": "enabled", "target_fps_idle": "targetFpsIdle",
     "aspect_ratio": "aspectRatio", "icon": "icon"
@@ -63,6 +72,11 @@ class WebcamManager:
         self.server.register_notification("webcam:webcams_changed")
         self.server.register_event_handler(
             "machine:public_ip_changed", self._set_default_host_ip
+        )
+        self._stream_sources: Dict[str, JpegFileSource] = {}
+        self.server.register_handler(
+            "/server/webcams/stream/(.*)", WebcamStreamHandler,
+            {"webcam_manager": self}
         )
 
     async def component_init(self) -> None:
@@ -116,6 +130,13 @@ class WebcamManager:
 
     def get_webcams(self) -> Dict[str, WebCam]:
         return self.webcams
+
+    def get_stream_source(self, webcam: WebCam) -> JpegFileSource:
+        source = self._stream_sources.get(webcam.name)
+        if source is None or source.path != webcam.stream_file:
+            source = JpegFileSource(webcam.stream_file)
+            self._stream_sources[webcam.name] = source
+        return source
 
     def _list_webcams(self) -> List[Dict[str, Any]]:
         return [wc.as_dict() for wc in self.webcams.values()]
@@ -247,6 +268,13 @@ class WebCam:
         self.service: str = kwargs["service"]
         self.stream_url: str = kwargs["stream_url"]
         self.snapshot_url: str = kwargs["snapshot_url"]
+        self.stream_file: str = kwargs.get("stream_file", "")
+        if self.stream_file and not self.stream_url:
+            # Moonraker itself serves the MJPEG stream for file-backed
+            # cameras; front ends consume it like any other MJPEG source.
+            self.stream_url = (
+                f"/server/webcams/stream/{url_quote(self.name, safe='')}"
+            )
         self.flip_horizontal: bool = kwargs["flip_horizontal"]
         self.flip_vertical: bool = kwargs["flip_vertical"]
         self.rotation: int = kwargs["rotation"]
@@ -404,8 +432,9 @@ class WebCam:
                 target_fps_idle=config.getint("target_fps_idle", 5),
                 location=config.get("location", "printer"),
                 service=config.get("service", "mjpegstreamer"),
-                stream_url=config.get("stream_url"),
+                stream_url=config.get("stream_url", ""),
                 snapshot_url=config.get("snapshot_url", ""),
+                stream_file=config.get("stream_file", ""),
                 flip_horizontal=config.getboolean("flip_horizontal", False),
                 flip_vertical=config.getboolean("flip_vertical", False),
                 rotation=config.getint("rotation", 0),
@@ -432,6 +461,7 @@ class WebCam:
             service=web_request.get_str("service", "mjpegstreamer"),
             stream_url=web_request.get_str("stream_url"),
             snapshot_url=web_request.get_str("snapshot_url", ""),
+            stream_file=web_request.get_str("stream_file", ""),
             flip_horizontal=web_request.get_boolean("flip_horizontal", False),
             flip_vertical=web_request.get_boolean("flip_vertical", False),
             rotation=web_request.get_int("rotation", 0),
@@ -454,6 +484,7 @@ class WebCam:
             service=str(cam_data.get("service", "mjpegstreamer")),
             stream_url=str(cam_data.get("urlStream", "")),
             snapshot_url=str(cam_data.get("urlSnapshot", "")),
+            stream_file=str(cam_data.get("streamFile", "")),
             flip_horizontal=bool(cam_data.get("flipX", False)),
             flip_vertical=bool(cam_data.get("flipY", False)),
             rotation=int(cam_data.get("rotation", cam_data.get("rotate", 0))),
@@ -461,6 +492,111 @@ class WebCam:
             extra_data=cam_data.get("extra_data", {}),
             uid=cam_data["uid"]
         )
+
+STREAM_BOUNDARY = "moonraker-webcam-stream"
+
+
+def mjpeg_chunk(frame: bytes) -> bytes:
+    header = (
+        f"--{STREAM_BOUNDARY}\r\n"
+        "Content-Type: image/jpeg\r\n"
+        f"Content-Length: {len(frame)}\r\n\r\n"
+    )
+    return header.encode() + frame + b"\r\n"
+
+
+class JpegFileSource:
+    """Latest frame of a JPEG file another process periodically rewrites.
+
+    Some camera daemons (notably the Snapmaker U1 internal camera) expose
+    no stream at all: they overwrite a single JPEG a few times per second.
+    This source watches such a file and exposes each distinct, completely
+    written frame so Moonraker can serve it as a standard MJPEG stream.
+    Consumers share one source per webcam and track the frame digest
+    themselves, so every client sees every distinct frame.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._token: Optional[Tuple[int, int]] = None
+        self._frame: Optional[bytes] = None
+        self.frame_digest: Optional[bytes] = None
+
+    def refresh(self) -> Optional[bytes]:
+        """Return the newest complete frame, or None if not yet available."""
+        try:
+            stat = os.stat(self.path)
+        except OSError:
+            return self._frame
+        token = (stat.st_mtime_ns, stat.st_size)
+        if token == self._token:
+            return self._frame
+        try:
+            with open(self.path, "rb") as fp:
+                data = fp.read()
+            stat = os.stat(self.path)
+        except OSError:
+            return self._frame
+        if (stat.st_mtime_ns, stat.st_size) != token or len(data) != token[1]:
+            return self._frame  # replaced mid-read; retry on the next poll
+        if len(data) < 4 or not data.startswith(b"\xff\xd8") \
+                or not data.endswith(b"\xff\xd9"):
+            return self._frame  # torn write; the writer is not finished
+        self._token = token
+        digest = hashlib.sha256(data).digest()
+        if digest != self.frame_digest:
+            self.frame_digest = digest
+            self._frame = data
+        return self._frame
+
+
+class WebcamStreamHandler(AuthorizedRequestHandler):
+    """Serves a file-backed webcam as multipart MJPEG.
+
+    Registered for webcams configured with `stream_file`.  Each client is
+    sent every distinct frame at the rate the file changes, capped by the
+    webcam's `target_fps`, so browsers, Home Assistant, Frigate and other
+    MJPEG consumers work with snapshot-only cameras unchanged.
+    """
+
+    def initialize(self, webcam_manager: WebcamManager) -> None:
+        super().initialize()
+        self.webcam_manager = webcam_manager
+        self._closed = False
+
+    def on_connection_close(self) -> None:
+        self._closed = True
+
+    async def get(self, name: str) -> None:
+        webcam = self.webcam_manager.webcams.get(url_unquote(name))
+        if webcam is None or not webcam.stream_file:
+            self.send_error(404)
+            return
+        source = self.webcam_manager.get_stream_source(webcam)
+        self.set_header(
+            "Content-Type",
+            f"multipart/x-mixed-replace; boundary={STREAM_BOUNDARY}"
+        )
+        self.set_header("Cache-Control", "no-store")
+        min_interval = 1. / webcam.target_fps if webcam.target_fps > 0 else 0.
+        sent_digest: Optional[bytes] = None
+        last_sent = 0.
+        try:
+            while not self._closed:
+                frame = source.refresh()
+                now = time.monotonic()
+                if frame is not None \
+                        and source.frame_digest != sent_digest \
+                        and now - last_sent >= min_interval:
+                    sent_digest = source.frame_digest
+                    last_sent = now
+                    self.write(mjpeg_chunk(frame))
+                    await self.flush()
+                else:
+                    await asyncio.sleep(0.05)
+        except StreamClosedError:
+            pass
+
 
 def load_component(config: ConfigHelper) -> WebcamManager:
     return WebcamManager(config)

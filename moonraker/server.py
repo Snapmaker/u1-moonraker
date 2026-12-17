@@ -110,6 +110,7 @@ class Server:
         self.register_debug_endpoint = app.register_debug_endpoint
         self.register_static_file_handler = app.register_static_file_handler
         self.register_upload_handler = app.register_upload_handler
+        self.register_handler = app.register_handler
         self.log_manager.set_server(self)
         self.websocket_manager: WebsocketManager
         self.websocket_manager = self.load_component(config, "websockets")

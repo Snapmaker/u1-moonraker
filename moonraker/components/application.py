@@ -417,6 +417,16 @@ class MoonrakerApp:
             f"{self._route_prefix}{pattern}", handler, None
         )
 
+    def register_handler(
+        self,
+        pattern: str,
+        handler: Any,
+        params: Optional[Dict[str, Any]] = None
+    ) -> None:
+        self.mutable_router.add_handler(
+            f"{self._route_prefix}{pattern}", handler, params
+        )
+
     def register_debug_endpoint(
         self,
         endpoint: str,
